@@ -189,14 +189,19 @@ class PinterestScraper:
     ) -> int:
         """
         Main loop: collect URLs from the current page by scrolling,
-        download new ones immediately in small concurrent batches,
-        stop exactly when `target` images are saved.
+        download new ones immediately, stop exactly when `target` images saved.
+        If the page stops yielding new images, jump to a related pin and continue.
         """
-        seen_urls: set[str] = set()   # URLs seen on page (avoids re-processing)
-        downloaded = 0                 # successfully saved images
-        file_index = 0                 # sequential file number
+        seen_urls: set[str] = set()      # image URLs already processed
+        visited_pins: set[str] = set()   # pin page URLs already visited
+        downloaded = 0
+        file_index = 0
         stale_rounds = 0
-        MAX_STALE = 20                 # stop scrolling if no new URLs for N rounds
+        MAX_STALE = 5          # after this many empty rounds, try jumping to next pin
+        MAX_JUMPS = 40         # safety cap on total pin jumps
+
+        visited_pins.add(page.url)
+        jumps = 0
 
         headers = {
             "Referer": "https://www.pinterest.com/",
@@ -204,45 +209,42 @@ class PinterestScraper:
         }
 
         async with httpx.AsyncClient(headers=headers, http2=False) as client:
-            while downloaded < target and stale_rounds < MAX_STALE:
+            while downloaded < target and jumps < MAX_JUMPS:
                 if stop_event and stop_event.is_set():
                     break
-
-                # Grab all img URLs currently visible on the page
-                # raw = await page.evaluate("""() => {
-                #     return Array.from(document.querySelectorAll('img[src]'))
-                #                .map(i => i.src);
-                # }""")
 
                 raw = await page.evaluate("""() => {
                     const imgs = document.querySelectorAll('img[src], img[srcset]');
                     const urls = [];
                     imgs.forEach(img => {
                         if (img.srcset) {
-                            const parts = img.srcset.split(',').map(s => s.trim().split(' ')[0]);
-                            urls.push(...parts);
+                            img.srcset.split(',').forEach(s => urls.push(s.trim().split(' ')[0]));
                         } else {
                             urls.push(img.src);
                         }
                     });
                     return urls;
                 }""")
-                
-                # DEBUG
-                self.log(f"   🐛 Всего img на странице: {len(raw)}")
-                self.log(f"   🐛 Первые 3: {raw[:3]}")
-                
-                # Проверим что вообще на странице
-                page_info = await page.evaluate("""() => {
+
+                # ДОПОЛНИТЕЛЬНЫЙ ДЕБАГ структуры страницы
+                structure_debug = await page.evaluate("""() => {
                     return {
-                        url: window.location.href,
-                        title: document.title,
-                        body_text: document.body.innerText.slice(0, 200)
+                        total_imgs: document.querySelectorAll('img').length,
+                        total_links_pin: document.querySelectorAll('a[href*="/pin/"]').length,
+                        has_related_section: !!document.querySelector('[data-test-id*="related"]'),
+                        has_grid: !!document.querySelector('[data-grid-item]'),
+                        grid_items_count: document.querySelectorAll('[data-grid-item]').length,
+                        scroll_height: document.body.scrollHeight,
+                        scroll_position: window.scrollY,
+                        viewport_height: window.innerHeight,
+                        all_data_test_ids: Array.from(document.querySelectorAll('[data-test-id]'))
+                            .map(e => e.getAttribute('data-test-id'))
+                            .filter((v, i, a) => a.indexOf(v) === i)
+                            .slice(0, 30)
                     }
                 }""")
-                self.log(f"   🐛 URL: {page_info['url']}")
-                self.log(f"   🐛 Title: {page_info['title']}")
-                self.log(f"   🐛 Body: {page_info['body_text'][:100]}")
+                self.log(f"   🐛🐛 Структура: imgs={structure_debug['total_imgs']}, pin_links={structure_debug['total_links_pin']}, grid_items={structure_debug['grid_items_count']}, scroll={structure_debug['scroll_position']}/{structure_debug['scroll_height']}")
+                self.log(f"   🐛🐛 data-test-ids: {structure_debug['all_data_test_ids']}")
 
                 new_urls = self._extract_page_urls(raw, seen_urls)
 
@@ -250,13 +252,11 @@ class PinterestScraper:
                     stale_rounds += 1
                 else:
                     stale_rounds = 0
-                    # Download this batch, stopping as soon as target is reached
                     for url in new_urls:
                         if downloaded >= target:
                             break
                         if stop_event and stop_event.is_set():
                             break
-                        # Skip URLs already in the DB
                         if self.db.url_exists(url):
                             self.log(f"   ⏭  Уже в базе: {url[-45:]}")
                             continue
@@ -267,25 +267,114 @@ class PinterestScraper:
                             self.log(f"   ✅ [{downloaded}/{target}] {Path(result).name}")
                             self.progress(downloaded, target)
 
+                if downloaded >= target:
+                    break
+                if stop_event and stop_event.is_set():
+                    break
+
                 self.log(f"   🔍 Скачано {downloaded}/{target}, прокручиваем...")
 
-                # Scroll агрессивнее — скроллим и window и body
-                await page.evaluate("""() => {
-                    window.scrollBy(0, window.innerHeight * 3);
-                    document.body.scrollTop += window.innerHeight * 3;
-                    const feed = document.querySelector('[data-test-id="related-pins-feed"]')
-                                 || document.querySelector('[data-test-id="ScrollableContainer"]')
-                                 || document.querySelector('main');
-                    if (feed) feed.scrollTop += 1500;
+                self.log(f"   🔍 Скачано {downloaded}/{target}, прокручиваем...")
+
+                scroll_info = await page.evaluate("""() => {
+                    const related = document.querySelector('[data-test-id="relatedPins"]');
+                    const masonry = document.querySelector('[data-test-id="masonry-container"]');
+                    const closeupBody = document.querySelector('[data-test-id="closeup-body"]');
+
+                    let scrolled_element = null;
+
+                    const candidates = [related, masonry, closeupBody, document.scrollingElement, document.documentElement, document.body];
+                    for (const el of candidates) {
+                        if (el && el.scrollHeight > el.clientHeight + 50) {
+                            el.scrollTop += window.innerHeight * 2;
+                            scrolled_element = el.getAttribute ? (el.getAttribute('data-test-id') || el.tagName) : 'unknown';
+                            break;
+                        }
+                    }
+
+                    window.scrollBy(0, window.innerHeight * 2);
+
+                    return {
+                        scrolled_element: scrolled_element,
+                        window_scroll_y: window.scrollY,
+                        body_scroll_height: document.body.scrollHeight
+                    };
                 }""")
+                self.log(f"   🐛🐛 Скроллили: {scroll_info['scrolled_element']}, window_y={scroll_info['window_scroll_y']}, body_height={scroll_info['body_scroll_height']}")
+
+                related_debug = await page.evaluate("""() => {
+                    const el = document.querySelector('[data-test-id="relatedPins"]');
+                    if (!el) return {found: false};
+                    const rect = el.getBoundingClientRect();
+                    return {
+                        found: true,
+                        scrollHeight: el.scrollHeight,
+                        clientHeight: el.clientHeight,
+                        offsetHeight: el.offsetHeight,
+                        rect_top: rect.top,
+                        rect_bottom: rect.bottom,
+                        rect_height: rect.height,
+                        children_count: el.children.length,
+                        inner_html_length: el.innerHTML.length
+                    };
+                }""")
+                self.log(f"   🐛🐛🐛 relatedPins debug: {related_debug}")
+
+                related_html_sample = await page.evaluate("""() => {
+                    const el = document.querySelector('[data-test-id="relatedPins"]');
+                    if (!el) return 'NOT FOUND';
+                    return el.innerHTML.slice(0, 3000);
+                }""")
+                self.log(f"   🐛🐛🐛🐛 relatedPins HTML sample:\n{related_html_sample}")
+
+                pattern_debug = await page.evaluate("""() => {
+                    const el = document.querySelector('[data-test-id="relatedPins"]');
+                    if (!el) return {found: false};
+                    const html = el.innerHTML;
+
+                    return {
+                        found: true,
+                        html_length: html.length,
+                        has_pinimg: html.includes('pinimg.com'),
+                        has_srcset: html.includes('srcset'),
+                        has_background_image: html.includes('background-image'),
+                        has_data_test_pin_id: html.includes('data-test-pin-id'),
+                        has_pin_href: html.includes('href="/pin/'),
+                        pinimg_count: (html.match(/pinimg\\.com/g) || []).length,
+                        sample_around_pinimg: html.includes('pinimg.com')
+                            ? html.substring(html.indexOf('pinimg.com') - 100, html.indexOf('pinimg.com') + 200)
+                            : 'no pinimg found',
+                        grid_item_count: el.querySelectorAll('[data-grid-item]').length,
+                        pin_card_count: el.querySelectorAll('[data-test-id="pin"]').length
+                    };
+                }""")
+                self.log(f"   🐛🐛🐛🐛 pattern_debug: {pattern_debug}")
+
                 await asyncio.sleep(2.5)
 
-                if stale_rounds >= 3:
-                    # Страница перестала грузить — прокрутим в начало и обратно
-                    await page.evaluate("window.scrollTo(0, 0)")
-                    await asyncio.sleep(1)
-                    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                    await asyncio.sleep(2)
+                if stale_rounds >= MAX_STALE:
+                    self.log(f"   🔄 Страница не даёт новых картинок, ищем следующий пин...")
+                    pin_links = await page.evaluate("""() => {
+                        return Array.from(document.querySelectorAll('a[href*="/pin/"]'))
+                            .map(a => a.href)
+                            .filter(h => h.match(/\\/pin\\/\\d+\\//));
+                    }""")
+                    candidates = [p for p in pin_links if p not in visited_pins]
+
+                    if candidates:
+                        next_pin = candidates[len(candidates) // 2]
+                        visited_pins.add(next_pin)
+                        jumps += 1
+                        self.log(f"   📌 Переход #{jumps} на пин: {next_pin[-50:]}")
+                        try:
+                            await page.goto(next_pin, wait_until="domcontentloaded", timeout=30000)
+                            await asyncio.sleep(3)
+                        except Exception as e:
+                            self.log(f"   ⚠️  Не удалось перейти: {e}")
+                        stale_rounds = 0
+                    else:
+                        self.log(f"   ⚠️  Не нашли новых пинов для перехода, завершаем")
+                        break
 
         return downloaded
 
